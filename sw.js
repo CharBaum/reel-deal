@@ -1,5 +1,5 @@
 // Keeps the app opening offline. Network first so updates show up right away.
-const C = "reel-deal-v1";
+const C = "reel-deal-v2";
 self.addEventListener("install", e => { self.skipWaiting(); e.waitUntil(caches.open(C).then(c => c.addAll(["./", "index.html", "manifest.json", "icon-180.png", "icon-192.png"]))); });
 self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 self.addEventListener("fetch", e => {

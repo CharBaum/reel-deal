@@ -57,7 +57,10 @@ input:focus,textarea:focus,select:focus{outline:3px solid color-mix(in srgb,var(
 .suggest .preview{display:flex;gap:10px;align-items:center;margin-bottom:10px;font-size:15px}
 .suggest .preview img{width:44px;height:58px;object-fit:cover;border-radius:8px;flex:none}
 .pick{display:flex;flex-wrap:wrap;gap:8px}
-.pick .chip.suggested{background:var(--acc);color:#fff;border-color:var(--acc)}
+.pick .chip[aria-pressed=true]{background:var(--acc);color:#fff;border-color:var(--acc)}
+.pick .chip.small-add{border-style:dashed;color:var(--grey)}
+.savebtn{width:100%;margin-top:12px}
+.tags{display:flex;gap:5px;flex-wrap:wrap}
 dialog{border:0;border-radius:20px;padding:20px;width:min(92vw,460px);background:var(--card);color:var(--ink);box-shadow:0 20px 60px rgba(0,0,0,.3)}
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h2{margin:0 0 12px;font-size:21px}
@@ -91,13 +94,14 @@ dialog .field label{display:block;font-size:14px;font-weight:600;color:var(--gre
     <div class="suggest" id="suggest">
       <div class="preview" id="preview"></div>
       <input type="text" id="nameIn" placeholder="Give it a name (optional)" style="margin-bottom:10px" hidden>
-      <p id="suggestMsg">Which folder?</p>
+      <p id="suggestMsg">Pick one or more tags:</p>
       <div class="pick" id="pick"></div>
+      <button type="button" class="btn savebtn" id="saveNew">Save video</button>
     </div>
   </form>
 
   <input type="search" class="search" id="q" placeholder="Search saved videos" aria-label="Search">
-  <div class="chips" id="chips" role="toolbar" aria-label="Filter by category"></div>
+  <div class="chips" id="chips" role="toolbar" aria-label="Filter by tag"></div>
   <div class="list" id="list"></div>
 </main>
 
@@ -105,7 +109,7 @@ dialog .field label{display:block;font-size:14px;font-weight:600;color:var(--gre
   <form method="dialog" id="editForm">
     <h2>Edit video</h2>
     <div class="field"><label for="eTitle">Name</label><input type="text" id="eTitle"></div>
-    <div class="field"><label for="eCat">Folder</label><select id="eCat"></select></div>
+    <div class="field"><label>Tags</label><div class="pick" id="eTags"></div></div>
     <div class="field"><label for="eNote">Note</label><input type="text" id="eNote" placeholder="Optional"></div>
     <div class="stack">
       <button class="btn" value="save">Save</button>
@@ -118,10 +122,10 @@ dialog .field label{display:block;font-size:14px;font-weight:600;color:var(--gre
 
 <dialog id="menuDlg">
   <h2>Settings</h2>
-  <div class="field"><label>Folders</label></div>
+  <div class="field"><label>Tags</label></div>
   <div class="stack" id="catList"></div>
   <div class="catrow" style="margin:10px 0 18px">
-    <input type="text" id="newCat" placeholder="New folder name">
+    <input type="text" id="newCat" placeholder="New tag name">
     <button class="btn" id="addCat">Add</button>
   </div>
   <div class="field"><label>Backup</label></div>
@@ -137,7 +141,7 @@ dialog .field label{display:block;font-size:14px;font-weight:600;color:var(--gre
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
-// Starter links preloaded on first open. Add {url, cat, title} entries and bump STARTER_VERSION
+// Starter links preloaded on first open. Add {url, tags: [...], title} entries and bump STARTER_VERSION
 // to push new ones; links already saved are skipped.
 const STARTER_VERSION = 1;
 const STARTER = [];
@@ -161,9 +165,12 @@ const store = {
 };
 let links = store.get("rd.links", []);
 let cats = store.get("rd.cats", DEFAULT_CATS.slice());
+// Older versions stored one folder per video in l.cat; turn that into a tag list.
+if(links.some(l => !Array.isArray(l.tags))){ links.forEach(l => { if(!Array.isArray(l.tags)) l.tags = l.cat ? [l.cat] : []; delete l.cat; }); localStorage.setItem("rd.links", JSON.stringify(links)); }
 let filter = "All";
-let pending = null; // link waiting for a folder pick
+let pending = null; // link waiting for tags
 
+function tagsOf(l){ return l.tags && l.tags.length ? l.tags : []; }
 function save(){ store.set("rd.links", links); store.set("rd.cats", cats); }
 function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
 
@@ -189,19 +196,19 @@ function platformIcon(p){ return {TikTok:"🎵",Instagram:"📸",YouTube:"▶️
 function keyOf(url){ return url.replace(/^https?:\/\/(www\.|m\.|vm\.)?/i,"").replace(/\/$/,"").toLowerCase(); }
 
 function guessCat(text){
-  if(!text) return null;
+  if(!text) return [];
   const t = " " + text.toLowerCase().replace(/[#@]/g," ") + " ";
-  let best = null, bestScore = 0;
+  const scores = [];
   for(const [cat, words] of Object.entries(KEYWORDS)){
     if(!cats.includes(cat)) continue;
     let score = 0;
     for(const w of words){
       if(/^\W+$/.test(w) ? t.includes(w) : new RegExp("[^a-z]" + w.replace(/[.*+?^${}()|[\]\\]/g,"\\$&") + "[^a-z]").test(t)) score++;
     }
-    if(cat === "Funny") score *= 0.6; // Funny is a fallback, let specific folders win ties
-    if(score > bestScore){ bestScore = score; best = cat; }
+    if(score) scores.push([cat, score]);
   }
-  return best;
+  // Up to 3 matching tags, strongest first
+  return scores.sort((a,b) => b[1] - a[1]).slice(0,3).map(x => x[0]);
 }
 
 async function lookup(url){
@@ -226,7 +233,7 @@ function displayTitle(l){ return l.title || (l.platform + " video" + (l.author ?
 
 function render(){
   const q = $("#q").value.trim().toLowerCase();
-  const counts = {}; links.forEach(l => counts[l.cat] = (counts[l.cat] || 0) + 1);
+  const counts = {}; links.forEach(l => tagsOf(l).forEach(t => counts[t] = (counts[t] || 0) + 1));
   $("#count").textContent = links.length === 1 ? "1 saved video" : links.length + " saved videos";
 
   const chipCats = ["All", ...cats, ...Object.keys(counts).filter(c => !cats.includes(c))];
@@ -234,8 +241,8 @@ function render(){
   $("#chips").innerHTML = chipCats.map(c => `<button class="chip" data-cat="${esc(c)}" aria-pressed="${c === filter}">${c === "All" ? "All" : (EMOJI[c] || "📁") + " " + esc(c)}<b>${c === "All" ? links.length : (counts[c] || 0)}</b></button>`).join("");
 
   const shown = links
-    .filter(l => filter === "All" || l.cat === filter)
-    .filter(l => !q || [l.title, l.author, l.note, l.cat, l.platform, l.url].join(" ").toLowerCase().includes(q))
+    .filter(l => filter === "All" || tagsOf(l).includes(filter))
+    .filter(l => !q || [l.title, l.author, l.note, tagsOf(l).join(" "), l.platform, l.url].join(" ").toLowerCase().includes(q))
     .sort((a,b) => b.added - a.added);
 
   if(!links.length){
@@ -246,10 +253,10 @@ function render(){
 
   $("#list").innerHTML = shown.map(l => `
     <a class="item" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer" data-id="${l.id}">
-      <div class="thumb">${EMOJI[l.cat] || platformIcon(l.platform)}${l.thumb ? `<img src="${esc(l.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}</div>
+      <div class="thumb">${EMOJI[tagsOf(l)[0]] || platformIcon(l.platform)}${l.thumb ? `<img src="${esc(l.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}</div>
       <div class="meta">
         <div class="title">${esc(displayTitle(l))}</div>
-        <div class="sub"><span class="tag">${esc(l.cat)}</span><span>${platformIcon(l.platform)} ${esc(l.platform)}</span><span>· ${fmtDate(l.added)}</span></div>
+        <div class="sub">${tagsOf(l).map(t => `<span class="tag">${esc(t)}</span>`).join("")}<span>${platformIcon(l.platform)} ${esc(l.platform)}</span><span>· ${fmtDate(l.added)}</span></div>
         ${l.note ? `<div class="sub">${esc(l.note)}</div>` : ""}
       </div>
       <button class="more" data-edit="${l.id}" aria-label="Edit">⋯</button>
@@ -261,33 +268,49 @@ async function startAdd(raw){
   const url = cleanUrl(raw);
   if(!url){ toast("That doesn't look like a link"); return; }
   const dup = links.find(l => keyOf(l.url) === keyOf(url));
-  if(dup){ toast("Already saved in " + dup.cat); $("#url").value = ""; return; }
+  if(dup){ toast("Already saved" + (tagsOf(dup).length ? " as " + tagsOf(dup).join(", ") : "")); $("#url").value = ""; return; }
 
   const platform = platformOf(url);
   pending = {id: uid(), url, platform, title: "", author: "", thumb: "", note: "", added: Date.now()};
   $("#url").value = url;
   $("#preview").innerHTML = `<span>${platformIcon(platform)} Looking it up…</span>`;
-  $("#suggestMsg").textContent = "Which folder?";
-  renderPick(null);
+  $("#suggestMsg").textContent = "Pick one or more tags:";
+  pending.tags = [];
+  renderPick();
   $("#suggest").classList.add("show");
 
   const info = await lookup(url);
   if(!pending || pending.url !== url) return;
   Object.assign(pending, info);
   const guess = guessCat([info.title, info.author].join(" "));
+  if(!pending.tags.length) pending.tags = guess.slice();
   $("#preview").innerHTML = (info.thumb ? `<img src="${esc(info.thumb)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : "") +
     `<span>${platformIcon(platform)} ${esc(info.title ? info.title.slice(0,110) : platform + " video")}</span>`;
-  $("#suggestMsg").textContent = guess ? `Looks like ${guess}. Tap to save:` : "Which folder?";
+  $("#suggestMsg").textContent = guess.length ? `Looks like ${guess.join(" + ")}. Tap to add or remove tags:` : "Pick one or more tags:";
   $("#nameIn").hidden = !!info.title;
   renderPick(guess);
 }
-function renderPick(guess){
-  const order = guess ? [guess, ...cats.filter(c => c !== guess)] : cats;
-  $("#pick").innerHTML = order.map(c => `<button type="button" class="chip${c === guess ? " suggested" : ""}" data-pick="${esc(c)}">${EMOJI[c] || "📁"} ${esc(c)}</button>`).join("");
+function tagChips(selected){
+  return cats.map(c => `<button type="button" class="chip" data-pick="${esc(c)}" aria-pressed="${selected.includes(c)}">${EMOJI[c] || "🏷️"} ${esc(c)}</button>`).join("")
+    + `<button type="button" class="chip small-add" data-newtag="1">＋ New tag</button>`;
 }
-function finishAdd(cat){
+function renderPick(){ $("#pick").innerHTML = tagChips(pending ? pending.tags : []); }
+function toggleTag(list, b){
+  const t = b.dataset.pick, i = list.indexOf(t);
+  if(i >= 0) list.splice(i, 1); else list.push(t);
+  b.setAttribute("aria-pressed", i < 0);
+}
+function newTagPrompt(list, rerender){
+  const name = (prompt("New tag name") || "").trim();
+  if(!name) return;
+  if(!cats.includes(name)){ cats.push(name); save(); }
+  if(!list.includes(name)) list.push(name);
+  rerender();
+}
+function finishAdd(){
   if(!pending) return;
-  pending.cat = cat;
+  if(!pending.tags.length) pending.tags = [cats.includes("Other") ? "Other" : cats[0]];
+  const tags = pending.tags.slice();
   const nm = $("#nameIn").value.trim(); if(nm) pending.title = nm;
   $("#nameIn").value = ""; $("#nameIn").hidden = true;
   links.push(pending);
@@ -297,7 +320,7 @@ function finishAdd(cat){
   $("#suggest").classList.remove("show");
   filter = "All";
   render();
-  toast("Saved to " + cat);
+  toast("Saved: " + tags.join(", "));
 }
 
 $("#url").addEventListener("paste", e => {
@@ -312,14 +335,23 @@ $("#pasteBtn").addEventListener("click", async () => {
     if(txt) startAdd(txt); else toast("Clipboard is empty");
   }catch{ $("#url").focus(); toast("Press and hold in the box, then tap Paste"); }
 });
-$("#pick").addEventListener("click", e => { const b = e.target.closest("[data-pick]"); if(b) finishAdd(b.dataset.pick); });
+$("#pick").addEventListener("click", e => {
+  if(!pending) return;
+  const b = e.target.closest("[data-pick]"); if(b) return toggleTag(pending.tags, b);
+  if(e.target.closest("[data-newtag]")) newTagPrompt(pending.tags, renderPick);
+});
+$("#saveNew").addEventListener("click", finishAdd);
 
 // ---------- browsing ----------
 $("#q").addEventListener("input", render);
 $("#chips").addEventListener("click", e => { const b = e.target.closest("[data-cat]"); if(b){ filter = b.dataset.cat; render(); } });
 
 // ---------- editing ----------
-let editing = null;
+let editing = null, editTags = [];
+$("#eTags").addEventListener("click", e => {
+  const b = e.target.closest("[data-pick]"); if(b) return toggleTag(editTags, b);
+  if(e.target.closest("[data-newtag]")) newTagPrompt(editTags, () => $("#eTags").innerHTML = tagChips(editTags));
+});
 $("#list").addEventListener("click", e => {
   const b = e.target.closest("[data-edit]");
   if(!b) return;
@@ -328,8 +360,8 @@ $("#list").addEventListener("click", e => {
   if(!editing) return;
   $("#eTitle").value = editing.title || "";
   $("#eTitle").placeholder = displayTitle(editing);
-  const opts = cats.includes(editing.cat) ? cats : [...cats, editing.cat];
-  $("#eCat").innerHTML = opts.map(c => `<option${c === editing.cat ? " selected" : ""}>${esc(c)}</option>`).join("");
+  editTags = tagsOf(editing).slice();
+  $("#eTags").innerHTML = tagChips(editTags);
   $("#eNote").value = editing.note || "";
   $("#editDlg").showModal();
 });
@@ -338,7 +370,7 @@ $("#editDlg").addEventListener("close", async () => {
   if(!editing) return;
   if(v === "save"){
     editing.title = $("#eTitle").value.trim();
-    editing.cat = $("#eCat").value;
+    editing.tags = editTags.slice();
     editing.note = $("#eNote").value.trim();
     save(); render(); toast("Saved");
   }else if(v === "delete"){
@@ -355,7 +387,7 @@ $("#editDlg").addEventListener("close", async () => {
 function renderCats(){
   $("#catList").innerHTML = cats.map((c,i) => `
     <div class="catrow">
-      <input type="text" value="${esc(c)}" data-rename="${i}" aria-label="Folder name">
+      <input type="text" value="${esc(c)}" data-rename="${i}" aria-label="Tag name">
       <button class="icon-btn" data-delcat="${i}" aria-label="Delete ${esc(c)}">✕</button>
     </div>`).join("");
 }
@@ -367,21 +399,17 @@ $("#catList").addEventListener("change", e => {
   const old = cats[i], name = e.target.value.trim();
   if(!name || cats.includes(name)){ e.target.value = old; return; }
   cats[i] = name;
-  links.forEach(l => { if(l.cat === old) l.cat = name; });
+  links.forEach(l => { l.tags = tagsOf(l).map(t => t === old ? name : t); });
   if(EMOJI[old] && !EMOJI[name]) EMOJI[name] = EMOJI[old];
   save(); toast("Renamed");
 });
 $("#catList").addEventListener("click", e => {
   const b = e.target.closest("[data-delcat]"); if(!b) return;
   const c = cats[b.dataset.delcat];
-  const n = links.filter(l => l.cat === c).length;
-  if(cats.length <= 1) return;
+  const n = links.filter(l => tagsOf(l).includes(c)).length;
+  if(n && !confirm(`Remove the "${c}" tag? ${n} video${n === 1 ? "" : "s"} will keep their other tags.`)) return;
   cats.splice(b.dataset.delcat, 1);
-  if(n){
-    const to = cats.includes("Other") ? "Other" : cats[0];
-    links.forEach(l => { if(l.cat === c) l.cat = to; });
-    toast(`Moved ${n} to ${to}`);
-  }
+  links.forEach(l => { l.tags = tagsOf(l).filter(t => t !== c); });
   save(); renderCats();
 });
 $("#addCat").addEventListener("click", () => {
@@ -409,11 +437,11 @@ $("#importFile").addEventListener("change", async e => {
     const have = new Set(links.map(l => keyOf(l.url)));
     for(const l of d.links){
       const url = cleanUrl(l.url); if(!url || have.has(keyOf(url))) continue;
-      links.push({id: l.id || uid(), url, platform: platformOf(url), title: l.title || "", author: l.author || "", thumb: l.thumb || "", note: l.note || "", cat: l.cat || "Other", added: l.added || Date.now()});
+      links.push({id: l.id || uid(), url, platform: platformOf(url), title: l.title || "", author: l.author || "", thumb: l.thumb || "", note: l.note || "", tags: Array.isArray(l.tags) ? l.tags.filter(t => typeof t === "string") : (l.cat ? [l.cat] : []), added: l.added || Date.now()});
       have.add(keyOf(url)); added++;
     }
     (d.cats || []).forEach(c => { if(typeof c === "string" && !cats.includes(c)) cats.push(c); });
-    links.forEach(l => { if(!cats.includes(l.cat)) cats.push(l.cat); });
+    links.forEach(l => tagsOf(l).forEach(t => { if(!cats.includes(t)) cats.push(t); }));
     save(); renderCats(); render(); toast(`Restored ${added} video${added === 1 ? "" : "s"}`);
   }catch{ toast("That file isn't a Reel Deal backup"); }
   e.target.value = "";
@@ -426,9 +454,9 @@ $("#importFile").addEventListener("change", async e => {
   const base = Date.now();
   STARTER.forEach((s, i) => {
     const url = cleanUrl(s.url); if(!url || have.has(keyOf(url))) return;
-    const cat = s.cat || "Other";
-    if(!cats.includes(cat)) cats.push(cat);
-    links.push({id: uid(), url, platform: platformOf(url), title: s.title || "", author: "", thumb: "", note: s.note || "", cat, added: base - i * 1000});
+    const tags = s.tags || (s.cat ? [s.cat] : ["Other"]);
+    tags.forEach(t => { if(!cats.includes(t)) cats.push(t); });
+    links.push({id: uid(), url, platform: platformOf(url), title: s.title || "", author: "", thumb: "", note: s.note || "", tags, added: base - i * 1000});
     have.add(keyOf(url));
   });
   store.set("rd.starter", STARTER_VERSION);
